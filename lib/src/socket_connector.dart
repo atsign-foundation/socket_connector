@@ -35,6 +35,11 @@ import 'package:socket_connector/src/types.dart';
 ///   [stalledFlushTimeout] closes its [Connection]. A relay flush begins once
 ///   [bufferHighWaterMark] bytes have been written toward a side since its
 ///   last flush, or one second after the first of them.
+/// - A connection closes as soon as either side ends what it sends, unless
+///   [halfCloseTimeout] is set. With it set, the far side is told that the
+///   side has ended (a half-close) once it has been written everything that
+///   side sent, and the connection goes on relaying the other way until that
+///   side ends too, or nothing has been relayed for [halfCloseTimeout].
 class SocketConnector {
   static const defaultTimeout = Duration(seconds: 30);
 
@@ -43,6 +48,10 @@ class SocketConnector {
 
   /// The default for [stalledFlushTimeout].
   static const defaultStalledFlushTimeout = Duration(minutes: 2);
+
+  /// The default for [halfCloseTimeout]: zero, which closes a connection as
+  /// soon as either of its sides ends.
+  static const defaultHalfCloseTimeout = Duration.zero;
 
   /// Backpressure high-water mark, in bytes, per relay direction.
   ///
@@ -100,6 +109,10 @@ class SocketConnector {
   /// side.
   final Map<Side, _FlushGate> _gates = {};
 
+  /// Connections one direction of which has ended, by the side whose socket
+  /// ended first.
+  final Map<Side, _HalfClose> _halfCloses = {};
+
   Timer? _timeoutTimer;
 
   SocketConnector({
@@ -110,8 +123,13 @@ class SocketConnector {
     this.keepAlive = SocketKeepAlive.defaults,
     this.closeFlushTimeout = defaultCloseFlushTimeout,
     this.stalledFlushTimeout = defaultStalledFlushTimeout,
+    this.halfCloseTimeout = defaultHalfCloseTimeout,
     IOSink? logger,
   }) {
+    if (halfCloseTimeout.isNegative) {
+      throw ArgumentError.value(
+          halfCloseTimeout, 'halfCloseTimeout', 'must not be negative');
+    }
     if (closeFlushTimeout.isNegative) {
       throw ArgumentError.value(
           closeFlushTimeout, 'closeFlushTimeout', 'must not be negative');
@@ -208,6 +226,23 @@ class SocketConnector {
   /// them. Zero or a negative value is refused.
   final Duration stalledFlushTimeout;
 
+  /// The longest a [Connection] stays open with nothing relayed once one of
+  /// its sides has ended what it sends. Zero, the default, closes a
+  /// connection as soon as either side ends, dropping whatever the far side
+  /// had yet to send; a negative value is refused.
+  ///
+  /// A side that ends what it sends, as a client does by shutting down the
+  /// write half of its socket once its request is sent, may still be waiting
+  /// to read the answer. With a timeout set, the connector writes everything
+  /// that side sent to the far side, shuts down the write half of the far
+  /// side's socket, and goes on relaying from the far side until that ends
+  /// too, when both sockets are closed.
+  ///
+  /// A side whose peer has gone away entirely ends the same way, and a far
+  /// side that neither sends nor ends in answer would hold its connection
+  /// open for good: the timeout closes it. Anything relayed restarts it.
+  final Duration halfCloseTimeout;
+
   /// Brings [thisSide] under management: applies [keepAlive] to its socket,
   /// optionally authenticates it, and pairs it with a [Side] from the opposite
   /// side to form a [Connection].
@@ -235,8 +270,13 @@ class SocketConnector {
     // Side - whether from an inbound accept or an outbound connect - funnels
     // through here, so this is the single place keep-alive needs to be set.
     keepAlive.applyTo(thisSide.socket, onError: (m) => _log(m, force: true));
-    unawaited(thisSide.socket.done.then((_) => _closeSide(thisSide),
-        onError: (Object _) => _closeSide(thisSide, failed: true)));
+    unawaited(thisSide.socket.done.then((_) {
+      // NOTE: done also completes when [_FlushGate.closeWrite] shuts down the
+      // write half of the socket, which is still being read from.
+      if (!thisSide.writeEnded) {
+        _closeSide(thisSide);
+      }
+    }, onError: (Object _) => _closeSide(thisSide, failed: true)));
     if (thisSide.socketAuthVerifier == null) {
       thisSide.authenticated = true;
     } else {
@@ -305,6 +345,23 @@ class SocketConnector {
         // its doc comment for why a plain pause() is not enough).
         late final StreamSubscription<Uint8List> sourceSub;
 
+        // The gate that writes toward the far side, whichever path feeds it.
+        late final _FlushGate farGate;
+
+        // Shuts down the write half of the far side's socket, which has been
+        // handed everything this side sent.
+        void endFarWrites() {
+          final Side far = side.farSide!;
+          final _HalfClose? halfClose = _halfCloses[side];
+          if (halfClose == null || far.state != SideState.open) {
+            return;
+          }
+          _log(chalk.brightBlue('Side ${side.name} has ended:'
+              ' shutting down writes to side ${far.name}'));
+          far.writeEnded = true;
+          farGate.closeWrite().whenComplete(halfClose.writesEnded);
+        }
+
         void onWriteError(Object e, StackTrace st) {
           _log('Failed to write to side ${side.farSide!.name} - closing',
               force: true);
@@ -358,9 +415,15 @@ class SocketConnector {
             },
           );
           _gates[side.farSide!] = gate;
+          farGate = gate;
           transformedSub = transformed.listen(
             gate.add,
-            onDone: () => _closeSide(side),
+            // NOTE: the transformer ends either because [_sourceEnded] closed
+            // its input, when the far side has now been handed everything, or
+            // of its own accord.
+            onDone: () => _halfCloses.containsKey(side)
+                ? endFarWrites()
+                : _closeSide(side),
             onError: (error) => _closeSide(side),
           );
         }
@@ -395,10 +458,14 @@ class SocketConnector {
             },
           );
           _gates[side.farSide!] = directGate;
+          farGate = directGate;
         }
 
         sourceSub = side.stream.listen((Uint8List data) {
           side.rcvd += data.length;
+          if (_halfCloses.isNotEmpty) {
+            _halfCloses[side.farSide!]?.lastRelayed = _clock.elapsed;
+          }
           if (logTraffic) {
             final message = String.fromCharCodes(data);
             if (side.isSideA) {
@@ -443,7 +510,14 @@ class SocketConnector {
           }
         }, onDone: () {
           _log('${side.stream.runtimeType}.onDone on side ${side.name}');
-          _closeSide(side);
+          _sourceEnded(
+            side,
+            endFarWrites: directGate != null
+                ? endFarWrites
+                // The transformer's own end, once it has passed on what it
+                // holds, is what ends the far side's writes.
+                : () => unawaited(side.farSide!.sink.close()),
+          );
         }, onError: (error) {
           _log(
               '${side.stream.runtimeType}.onError on side ${side.name}: $error',
@@ -452,6 +526,53 @@ class SocketConnector {
         });
       }
     }
+  }
+
+  /// Handles the end of what [side]'s socket sends.
+  ///
+  /// The first side of a [Connection] to end has its far side's writes ended
+  /// by [endFarWrites], and the connection goes on relaying the other way.
+  /// When the second ends too, the connection closes. See [halfCloseTimeout].
+  void _sourceEnded(Side side, {required void Function() endFarWrites}) {
+    final Side far = side.farSide!;
+    if (halfCloseTimeout == Duration.zero ||
+        side.state != SideState.open ||
+        far.state != SideState.open) {
+      _closeSide(side);
+      return;
+    }
+    side.readEnded = true;
+    final _HalfClose? earlier = _halfCloses[far];
+    if (earlier != null) {
+      // Both directions have ended. This side closes once it has been written
+      // the last of what the far side sent, and its close then closes the far
+      // side.
+      earlier.timer?.cancel();
+      unawaited(earlier.writesHaveEnded
+          .timeout(closeFlushTimeout, onTimeout: () {})
+          .whenComplete(() => _closeSide(side)));
+      return;
+    }
+    final _HalfClose halfClose = _HalfClose(_clock.elapsed);
+    _halfCloses[side] = halfClose;
+    halfClose.timer =
+        Timer(halfCloseTimeout, () => _closeIfIdle(side, halfClose));
+    endFarWrites();
+  }
+
+  /// Closes the half-closed connection [side] ended first on, unless
+  /// something has been relayed on it within [halfCloseTimeout].
+  void _closeIfIdle(Side side, _HalfClose halfClose) {
+    final Duration idle = _clock.elapsed - halfClose.lastRelayed;
+    if (idle < halfCloseTimeout) {
+      halfClose.timer =
+          Timer(halfCloseTimeout - idle, () => _closeIfIdle(side, halfClose));
+      return;
+    }
+    _log('Nothing relayed for $halfCloseTimeout since side ${side.name}'
+        ' ended - closing');
+    _closeSide(side);
+    _closeSide(side.farSide!);
   }
 
   /// The longest [_flushBeforeDestroy] waits for another flush to clear,
@@ -495,6 +616,8 @@ class SocketConnector {
       return;
     }
     side.state = SideState.closed;
+    _halfCloses.remove(side)?.end();
+    _halfCloses.remove(side.farSide)?.end();
     final farSideClose = _farSideCloses.remove(side);
     farSideClose?.timer.cancel();
     final Duration deadline =
@@ -530,7 +653,10 @@ class SocketConnector {
     // own flush still in flight), already broken, or past its deadline throws
     // here, and that must not cost this side its destroy() nor the far side
     // its close.
-    if (!failed) {
+    // NOTE: nor is a socket flushed whose write half the connector has shut
+    // down: it has been written everything already, and a flush of a closed
+    // sink does not complete.
+    if (!failed && !side.writeEnded) {
       try {
         _log(chalk.brightBlue('Flushing socket on side ${side.name}'));
         await _flushBeforeDestroy(side.socket, deadline);
@@ -714,6 +840,9 @@ class SocketConnector {
   /// - [stalledFlushTimeout] bounds how long a relay flush toward a side may
   ///   take before its connection is closed; see
   ///   [SocketConnector.stalledFlushTimeout].
+  /// - [halfCloseTimeout] bounds how long a connection stays open with nothing
+  ///   relayed once one side has ended what it sends; see
+  ///   [SocketConnector.halfCloseTimeout].
   /// - Set [verbose] to log activity and [logTraffic] to log relayed bytes, to
   ///   [logger] (defaults to stderr).
   static Future<SocketConnector> serverToServer({
@@ -733,6 +862,7 @@ class SocketConnector {
     SocketKeepAlive keepAlive = SocketKeepAlive.defaults,
     Duration closeFlushTimeout = SocketConnector.defaultCloseFlushTimeout,
     Duration stalledFlushTimeout = SocketConnector.defaultStalledFlushTimeout,
+    Duration halfCloseTimeout = SocketConnector.defaultHalfCloseTimeout,
     IOSink? logger,
     int backlog = 0,
   }) async {
@@ -748,6 +878,7 @@ class SocketConnector {
       keepAlive: keepAlive,
       closeFlushTimeout: closeFlushTimeout,
       stalledFlushTimeout: stalledFlushTimeout,
+      halfCloseTimeout: halfCloseTimeout,
       logger: logSink,
     );
     connector._serverSocketA = await ServerSocket.bind(
@@ -828,6 +959,9 @@ class SocketConnector {
   /// - [stalledFlushTimeout] bounds how long a relay flush toward a side may
   ///   take before its connection is closed; see
   ///   [SocketConnector.stalledFlushTimeout].
+  /// - [halfCloseTimeout] bounds how long a connection stays open with nothing
+  ///   relayed once one side has ended what it sends; see
+  ///   [SocketConnector.halfCloseTimeout].
   /// - Set [verbose] to log activity and [logTraffic] to log relayed bytes, to
   ///   [logger] (defaults to stderr).
   static Future<SocketConnector> socketToServer({
@@ -845,6 +979,7 @@ class SocketConnector {
     SocketKeepAlive keepAlive = SocketKeepAlive.defaults,
     Duration closeFlushTimeout = SocketConnector.defaultCloseFlushTimeout,
     Duration stalledFlushTimeout = SocketConnector.defaultStalledFlushTimeout,
+    Duration halfCloseTimeout = SocketConnector.defaultHalfCloseTimeout,
     IOSink? logger,
   }) async {
     IOSink logSink = logger ?? stderr;
@@ -857,6 +992,7 @@ class SocketConnector {
       keepAlive: keepAlive,
       closeFlushTimeout: closeFlushTimeout,
       stalledFlushTimeout: stalledFlushTimeout,
+      halfCloseTimeout: halfCloseTimeout,
       logger: logSink,
     );
 
@@ -894,6 +1030,9 @@ class SocketConnector {
   /// - [stalledFlushTimeout] bounds how long a relay flush toward a side may
   ///   take before its connection is closed; see
   ///   [SocketConnector.stalledFlushTimeout].
+  /// - [halfCloseTimeout] bounds how long a connection stays open with nothing
+  ///   relayed once one side has ended what it sends; see
+  ///   [SocketConnector.halfCloseTimeout].
   /// - Set [verbose] to log activity and [logTraffic] to log relayed bytes, to
   ///   [logger] (defaults to stderr).
   static Future<SocketConnector> socketToSocket({
@@ -910,6 +1049,7 @@ class SocketConnector {
     SocketKeepAlive keepAlive = SocketKeepAlive.defaults,
     Duration closeFlushTimeout = SocketConnector.defaultCloseFlushTimeout,
     Duration stalledFlushTimeout = SocketConnector.defaultStalledFlushTimeout,
+    Duration halfCloseTimeout = SocketConnector.defaultHalfCloseTimeout,
     IOSink? logger,
   }) async {
     IOSink logSink = logger ?? stderr;
@@ -920,6 +1060,7 @@ class SocketConnector {
       keepAlive: keepAlive,
       closeFlushTimeout: closeFlushTimeout,
       stalledFlushTimeout: stalledFlushTimeout,
+      halfCloseTimeout: halfCloseTimeout,
       logger: logSink,
     );
 
@@ -979,6 +1120,9 @@ class SocketConnector {
   /// - [stalledFlushTimeout] bounds how long a relay flush toward a side may
   ///   take before its connection is closed; see
   ///   [SocketConnector.stalledFlushTimeout].
+  /// - [halfCloseTimeout] bounds how long a connection stays open with nothing
+  ///   relayed once one side has ended what it sends; see
+  ///   [SocketConnector.halfCloseTimeout].
   /// - Set [verbose] to log activity and [logTraffic] to log relayed bytes, to
   ///   [logger] (defaults to stderr).
   static Future<SocketConnector> serverToSocket(
@@ -996,6 +1140,7 @@ class SocketConnector {
       SocketKeepAlive keepAlive = SocketKeepAlive.defaults,
       Duration closeFlushTimeout = SocketConnector.defaultCloseFlushTimeout,
       Duration stalledFlushTimeout = SocketConnector.defaultStalledFlushTimeout,
+      Duration halfCloseTimeout = SocketConnector.defaultHalfCloseTimeout,
       IOSink? logger,
       bool multi = false,
       @Deprecated("use beforeJoining instead")
@@ -1012,6 +1157,7 @@ class SocketConnector {
       keepAlive: keepAlive,
       closeFlushTimeout: closeFlushTimeout,
       stalledFlushTimeout: stalledFlushTimeout,
+      halfCloseTimeout: halfCloseTimeout,
       logger: logSink,
     );
 
@@ -1166,6 +1312,11 @@ class _FlushGate {
   /// [ChunkTransformer] can be installed after this gate is built. See [add].
   final bool Function() _copyBeforeWrite;
 
+  /// Whether [closeWrite] has been asked for, and whether it has begun.
+  bool _closeWriteWanted = false;
+  bool _closeWriteBegun = false;
+  final Completer<void> _writeClosed = Completer<void>();
+
   int _unflushed = 0;
   int _stashedBytes = 0;
   bool _flushing = false;
@@ -1227,6 +1378,60 @@ class _FlushGate {
     }
   }
 
+  /// Shuts down the write half of the socket once everything given to [add]
+  /// has been written, leaving its read half open. Completes when the socket
+  /// has taken it all, or can no longer be written to.
+  ///
+  /// A shutdown that takes longer than the stall timeout is a stall.
+  Future<void> closeWrite() {
+    _closeWriteWanted = true;
+    _closeWriteWhenDrained();
+    return _writeClosed.future;
+  }
+
+  void _closeWriteWhenDrained() {
+    if (_stopped || _closeWriteBegun) {
+      return;
+    }
+    // NOTE: [_replay] calls back here once the flush in flight has settled
+    // and the stash has been written out.
+    if (_flushing || _stash.isNotEmpty) {
+      return;
+    }
+    _cancelDelayTimer();
+    _stallTimer ??= Timer(_stallTimeout, () {
+      _stallTimer = null;
+      _onStall();
+    });
+    try {
+      // NOTE: close() throws the bound-sink [StateError] synchronously, as
+      // flush() does, while some other flush holds the socket.
+      final Future<void> shutdown = _socket.close();
+      _closeWriteBegun = true;
+      shutdown.then((_) {
+        _cancelStallTimer();
+        _settleWriteClosed();
+      }, onError: (Object e, StackTrace st) {
+        _cancelStallTimer();
+        _settleWriteClosed();
+        _onError(e, st);
+      });
+    } on StateError catch (e) {
+      if (_isSinkBound(e)) {
+        Timer(const Duration(milliseconds: 1), _closeWriteWhenDrained);
+      } else {
+        _cancelStallTimer();
+        _settleWriteClosed();
+      }
+    }
+  }
+
+  void _settleWriteClosed() {
+    if (!_writeClosed.isCompleted) {
+      _writeClosed.complete();
+    }
+  }
+
   /// Pauses the source and flushes, replaying the stash when the flush
   /// settles.
   void _beginFlush() {
@@ -1257,6 +1462,7 @@ class _FlushGate {
     _stopped = true;
     _cancelDelayTimer();
     _cancelStallTimer();
+    _settleWriteClosed();
   }
 
   /// Flushes, retrying while some other flush holds the socket bound, and
@@ -1286,6 +1492,7 @@ class _FlushGate {
     _cancelStallTimer();
     _stash = <List<int>>[];
     _stashedBytes = 0;
+    _settleWriteClosed();
     _onError(error, stackTrace);
   }
 
@@ -1308,7 +1515,10 @@ class _FlushGate {
         add(data);
       }
     }
-    if (!_flushing) _resumeSource();
+    if (!_flushing) {
+      _resumeSource();
+      if (_closeWriteWanted) _closeWriteWhenDrained();
+    }
   }
 
   /// NOTE: [StreamSubscription.pause] is counted, so a pause that overlaps
@@ -1328,5 +1538,37 @@ class _FlushGate {
     }
     _paused = false;
     _resume();
+  }
+}
+
+/// A [Connection] one direction of which has ended.
+class _HalfClose {
+  _HalfClose(this.lastRelayed);
+
+  /// When something was last relayed in the direction still open, or the
+  /// first direction ended if nothing has been since, on the connector's
+  /// clock.
+  Duration lastRelayed;
+
+  /// Closes the connection once nothing has been relayed for
+  /// [SocketConnector.halfCloseTimeout].
+  Timer? timer;
+
+  final Completer<void> _writesEnded = Completer<void>();
+
+  /// Completes once the side still sending has had the write half of its
+  /// socket shut down, or can no longer be written to.
+  Future<void> get writesHaveEnded => _writesEnded.future;
+
+  void writesEnded() {
+    if (!_writesEnded.isCompleted) {
+      _writesEnded.complete();
+    }
+  }
+
+  /// Stops the timer, and releases whatever waits on [writesHaveEnded].
+  void end() {
+    timer?.cancel();
+    writesEnded();
   }
 }

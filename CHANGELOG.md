@@ -1,3 +1,15 @@
+## 2.8.0
+
+- feat: `halfCloseTimeout`, on `SocketConnector` and every factory. With it
+  set, a side that ends what it sends (a half-close) still receives what the
+  far side sends afterwards: the far side is written everything, has the
+  write half of its socket shut down, and is relayed from until it ends too.
+  The connection closes regardless once nothing has been relayed for
+  `halfCloseTimeout`. The default, zero, closes a connection as soon as
+  either side ends, as before.
+- feat: `Side.readEnded` and `Side.writeEnded` say which half of a
+  half-closed side's socket has ended.
+
 ## 2.7.0
 
 - feat: `connectionClosedStream` emits each `Connection` once both of its
