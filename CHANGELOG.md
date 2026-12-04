@@ -6,7 +6,9 @@
   write half of its socket shut down, and is relayed from until it ends too.
   The connection closes regardless once nothing has been relayed for
   `halfCloseTimeout`. The default, zero, closes a connection as soon as
-  either side ends, as before.
+  either side ends, as before. It is at most
+  `SocketConnector.maxHalfCloseTimeout`, two minutes: the constructor
+  refuses a longer one.
 - feat: `Side.readEnded` and `Side.writeEnded` say which half of a
   half-closed side's socket has ended.
 

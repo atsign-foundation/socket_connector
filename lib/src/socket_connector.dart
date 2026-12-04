@@ -53,6 +53,11 @@ class SocketConnector {
   /// soon as either of its sides ends.
   static const defaultHalfCloseTimeout = Duration.zero;
 
+  /// The longest [halfCloseTimeout]: two minutes. A half-closed connection
+  /// waits on a far side that may never answer, so a longer wait only holds
+  /// its sockets open for longer.
+  static const maxHalfCloseTimeout = Duration(minutes: 2);
+
   /// Backpressure high-water mark, in bytes, per relay direction.
   ///
   /// [Socket.add] never blocks: when the OS send buffer is full, bytes queue
@@ -129,6 +134,10 @@ class SocketConnector {
     if (halfCloseTimeout.isNegative) {
       throw ArgumentError.value(
           halfCloseTimeout, 'halfCloseTimeout', 'must not be negative');
+    }
+    if (halfCloseTimeout > maxHalfCloseTimeout) {
+      throw ArgumentError.value(halfCloseTimeout, 'halfCloseTimeout',
+          'must be at most $maxHalfCloseTimeout');
     }
     if (closeFlushTimeout.isNegative) {
       throw ArgumentError.value(
@@ -241,6 +250,8 @@ class SocketConnector {
   /// A side whose peer has gone away entirely ends the same way, and a far
   /// side that neither sends nor ends in answer would hold its connection
   /// open for good: the timeout closes it. Anything relayed restarts it.
+  ///
+  /// At most [maxHalfCloseTimeout]; the constructor refuses a longer one.
   final Duration halfCloseTimeout;
 
   /// Brings [thisSide] under management: applies [keepAlive] to its socket,

@@ -349,6 +349,19 @@ void main() {
       throwsArgumentError,
     );
   });
+
+  test('A halfCloseTimeout over two minutes is refused', () {
+    expect(SocketConnector.maxHalfCloseTimeout, const Duration(minutes: 2));
+    expect(
+      () => SocketConnector(
+          halfCloseTimeout: const Duration(minutes: 2, milliseconds: 1)),
+      throwsA(isA<ArgumentError>().having((e) => e.message, 'message',
+          contains('must be at most'))),
+    );
+    // The control: two minutes exactly is accepted.
+    SocketConnector(halfCloseTimeout: SocketConnector.maxHalfCloseTimeout)
+        .close();
+  });
 }
 
 /// A server which reads each request to its end, waits [delay], replies
