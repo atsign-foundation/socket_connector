@@ -127,6 +127,16 @@ class Side {
   /// those two directly is never true for a length-changing transform.
   int produced = 0;
 
+  /// Whether this side's socket has reported the end of what it sends, while
+  /// the connector goes on writing to it. See
+  /// [SocketConnector.halfCloseTimeout].
+  bool readEnded = false;
+
+  /// Whether the connector has shut down the write half of this side's
+  /// socket, having written everything its far side sent, while it goes on
+  /// reading from it. See [SocketConnector.halfCloseTimeout].
+  bool writeEnded = false;
+
   /// When the connector finished closing this side's socket, in UTC; null
   /// until then.
   DateTime? closedAt;
