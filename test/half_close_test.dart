@@ -193,6 +193,47 @@ void main() {
 
       expect(reply, 'whole');
     });
+
+    test('has the whole request delivered to a slow far side', () async {
+      final int original = SocketConnector.bufferHighWaterMark;
+      // The connector takes the whole request at once, so its end arrives
+      // while most of it is still queued toward the far side.
+      SocketConnector.bufferHighWaterMark = 1 << 30;
+      addTearDown(() => SocketConnector.bufferHighWaterMark = original);
+
+      final Uint8List request = _bytes(32 * 1024 * 1024, seed: 13);
+      final Completer<int> received = Completer<int>();
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(server.close);
+      server.listen((Socket socket) {
+        int got = 0;
+        final StreamSubscription<Uint8List> sub = socket.listen(
+            (Uint8List data) => got += data.length,
+            onError: received.completeError);
+        sub.onDone(() {
+          received.complete(got);
+          socket.destroy();
+        });
+        // Takes nothing until well after halfCloseTimeout.
+        sub.pause(Future<void>.delayed(const Duration(seconds: 1)));
+      });
+      final connector = await SocketConnector.serverToSocket(
+        addressB: InternetAddress.loopbackIPv4,
+        portB: server.port,
+        halfCloseTimeout: const Duration(milliseconds: 300),
+      );
+      addTearDown(connector.close);
+
+      final Socket client = await Socket.connect(
+          InternetAddress.loopbackIPv4, connector.sideAPort!);
+      addTearDown(client.destroy);
+      client.listen((_) {}, onError: (Object _) {});
+      client.add(request);
+      await client.close();
+
+      expect(await received.future.timeout(const Duration(seconds: 30)),
+          request.length);
+    });
   });
 
   group('A half-closed connection', () {

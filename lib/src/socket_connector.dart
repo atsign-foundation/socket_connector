@@ -664,13 +664,17 @@ class SocketConnector {
     // own flush still in flight), already broken, or past its deadline throws
     // here, and that must not cost this side its destroy() nor the far side
     // its close.
-    // NOTE: nor is a socket flushed whose write half the connector has shut
-    // down: it has been written everything already, and a flush of a closed
-    // sink does not complete.
-    if (!failed && !side.writeEnded) {
+    // NOTE: a socket whose write half the connector is shutting down is
+    // flushed by that shutdown, since a flush of a closed sink does not
+    // complete.
+    if (!failed) {
       try {
         _log(chalk.brightBlue('Flushing socket on side ${side.name}'));
-        await _flushBeforeDestroy(side.socket, deadline);
+        if (side.writeEnded) {
+          await _gates[side]?.closeWrite().timeout(deadline - _clock.elapsed);
+        } else {
+          await _flushBeforeDestroy(side.socket, deadline);
+        }
       } catch (err) {
         _log('Flush on side ${side.name} before close failed: $err');
       }
