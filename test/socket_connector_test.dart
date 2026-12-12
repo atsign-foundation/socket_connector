@@ -1027,6 +1027,106 @@ void main() {
       expect(k.intervalSeconds, 10);
       expect(k.probeCount, 5);
     });
+
+    group('Given a connector with keep-alive on', () {
+      Future<(Socket, Socket)> socketPair(
+          InternetAddress address, int port) async {
+        final server = await ServerSocket.bind(address, port);
+        addTearDown(server.close);
+        final accepted = server.first;
+        final peer = await Socket.connect(server.address, server.port);
+        addTearDown(peer.destroy);
+        final local = await accepted;
+        addTearDown(local.destroy);
+        return (peer, local);
+      }
+
+      Future<(Socket, Socket)> unixPair() async {
+        final dir = Directory.systemTemp.createTempSync('sc_ka_');
+        addTearDown(() => dir.deleteSync(recursive: true));
+        final address =
+            InternetAddress('${dir.path}/s', type: InternetAddressType.unix);
+        return socketPair(address, 0);
+      }
+
+      test(
+          'when a side\'s socket is a unix socket, then no keep-alive option'
+          ' is set on that socket and nothing is logged about keep-alive',
+          () async {
+        final sink = _LineSink();
+        final connector = SocketConnector(logger: sink);
+        addTearDown(connector.close);
+        final (_, accepted) = await unixPair();
+        final (connecting, _) = await unixPair();
+        final recordingA = _RecordingSocket(accepted);
+        final recordingB = _RecordingSocket(connecting);
+        expect(accepted.address.type, InternetAddressType.unix,
+            reason: 'the accepted socket on side A is a unix socket');
+        expect(connecting.address.type, InternetAddressType.unix,
+            reason: 'the connecting socket on side B is a unix socket');
+
+        await connector.handleSingleConnection(Side(recordingA, true));
+        await connector.handleSingleConnection(Side(recordingB, false));
+
+        for (final (name, recording, socket) in [
+          ('A', recordingA, accepted),
+          ('B', recordingB, connecting),
+        ]) {
+          expect(recording.options, isEmpty,
+              reason: 'setRawOption is never called on the side $name socket');
+          expect(keepAliveEnabled(socket), isFalse,
+              reason: 'SO_KEEPALIVE reads back as off on the side $name'
+                  ' socket');
+        }
+        expect(sink.lines.where((l) => l.contains('SocketKeepAlive')), isEmpty,
+            reason: 'nothing is logged about keep-alive');
+      }, testOn: 'mac-os || linux');
+
+      test(
+          'when a side\'s socket is a TCP socket, then keep-alive is applied'
+          ' to it as before', () async {
+        final sink = _LineSink();
+        final connector = SocketConnector(logger: sink);
+        addTearDown(connector.close);
+        final (_, local) = await socketPair(InternetAddress.loopbackIPv4, 0);
+        final recording = _RecordingSocket(local);
+        expect(local.address.type, InternetAddressType.IPv4,
+            reason: 'the socket under test is a TCP socket');
+
+        await connector.handleSingleConnection(Side(recording, true));
+
+        expect(recording.options, isNotEmpty,
+            reason: 'setRawOption is called on the socket');
+        expect(keepAliveEnabled(local), isTrue,
+            reason: 'SO_KEEPALIVE reads back as on');
+        expect(sink.lines.where((l) => l.contains('SocketKeepAlive')), isEmpty,
+            reason: 'applying keep-alive logs nothing');
+      });
+    });
+
+    test('a socket whose address cannot be read is given keep-alive',
+        () async {
+      final sink = _LineSink();
+      final connector = SocketConnector(logger: sink);
+      addTearDown(connector.close);
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(server.close);
+      final accepted = server.first;
+      final peer = await Socket.connect(server.address, server.port);
+      addTearDown(peer.destroy);
+      final local = await accepted;
+      addTearDown(local.destroy);
+      final unreadable = _AddressThrows(local);
+
+      await connector.handleSingleConnection(Side(unreadable, true));
+
+      expect(unreadable.options, isNotEmpty,
+          reason: 'setRawOption is called on the socket');
+      expect(keepAliveEnabled(local), isTrue,
+          reason: 'SO_KEEPALIVE reads back as on');
+      expect(sink.lines.where((l) => l.contains('SocketKeepAlive')), isEmpty,
+          reason: 'applying keep-alive logs nothing');
+    });
   });
 
   group('Backpressure tests', () {
@@ -1801,4 +1901,73 @@ class _MarkingChunkTransformer implements ChunkTransformer {
 
   @override
   void dispose() {}
+}
+
+/// An [IOSink] that keeps every line written to it.
+class _LineSink implements IOSink {
+  final List<String> lines = [];
+
+  @override
+  void writeln([Object? object = '']) => lines.add('$object');
+
+  @override
+  void write(Object? object) => writeln(object);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) =>
+      throw UnimplementedError('${invocation.memberName}');
+}
+
+/// A [_RecordingSocket] whose [address] cannot be read.
+class _AddressThrows extends _RecordingSocket {
+  _AddressThrows(super.inner);
+
+  @override
+  InternetAddress get address => throw SocketException.closed();
+}
+
+/// A [Socket] that passes everything to the socket it wraps and keeps each
+/// option given to [setRawOption].
+class _RecordingSocket extends StreamView<Uint8List> implements Socket {
+  _RecordingSocket(this._inner) : super(_inner);
+
+  final Socket _inner;
+  final List<RawSocketOption> options = [];
+
+  @override
+  void setRawOption(RawSocketOption option) {
+    options.add(option);
+    _inner.setRawOption(option);
+  }
+
+  @override
+  InternetAddress get address => _inner.address;
+
+  @override
+  InternetAddress get remoteAddress => _inner.remoteAddress;
+
+  @override
+  int get remotePort => _inner.remotePort;
+
+  @override
+  int get port => _inner.port;
+
+  @override
+  void add(List<int> data) => _inner.add(data);
+
+  @override
+  Future flush() => _inner.flush();
+
+  @override
+  Future close() => _inner.close();
+
+  @override
+  Future get done => _inner.done;
+
+  @override
+  void destroy() => _inner.destroy();
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) =>
+      throw UnimplementedError('${invocation.memberName}');
 }
