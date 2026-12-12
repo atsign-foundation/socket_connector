@@ -98,8 +98,9 @@ The snippets below assume `import 'dart:io';` (for `InternetAddress`) and
 
 ### TCP keep-alive
 
-Every socket the connector accepts or creates has TCP keep-alive enabled by
-default (idle 60s, interval 10s, count 5). Override it by passing a
+Every socket the connector accepts or creates, except a unix socket, which has
+no TCP keep-alive, has TCP keep-alive enabled by default (idle 60s, interval
+10s, count 5). Override it by passing a
 `SocketKeepAlive` to any of the factory methods (`serverToServer`,
 `socketToServer`, `socketToSocket`, `serverToSocket`):
 
