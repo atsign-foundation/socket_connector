@@ -160,7 +160,8 @@ class Side {
 enum SideState { open, closing, closed }
 
 /// TCP keep-alive configuration applied to every socket that a
-/// [SocketConnector] accepts or creates.
+/// [SocketConnector] accepts or creates, except a unix socket, which has no
+/// TCP keep-alive.
 ///
 /// When [enable] is true, `SO_KEEPALIVE` is turned on and the per-connection
 /// probe timings are tuned:
@@ -204,7 +205,7 @@ class SocketKeepAlive {
   /// Keep-alive turned off entirely.
   static const SocketKeepAlive disabled = SocketKeepAlive(enable: false);
 
-  /// Applies this configuration to [socket].
+  /// Applies this configuration to [socket], leaving a unix socket untouched.
   ///
   /// Each option is set independently; a failure on one (e.g. an option the
   /// running platform does not support) is reported via [onError] and does not
@@ -213,6 +214,8 @@ class SocketKeepAlive {
     void warn(String message) {
       if (onError != null) onError(message);
     }
+
+    if (_isUnix(socket)) return;
 
     if (Platform.isMacOS || Platform.isIOS) {
       // SOL_SOCKET = 0xffff, SO_KEEPALIVE = 0x0008
@@ -248,6 +251,14 @@ class SocketKeepAlive {
     } else {
       warn('SocketKeepAlive: unsupported platform '
           '${Platform.operatingSystem}');
+    }
+  }
+
+  bool _isUnix(Socket socket) {
+    try {
+      return socket.address.type == InternetAddressType.unix;
+    } catch (_) {
+      return false;
     }
   }
 

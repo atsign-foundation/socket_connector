@@ -22,8 +22,9 @@ import 'package:socket_connector/src/types.dart';
 ///   established [Connection] closes (i.e. [connections] becomes empty).
 /// - New [Connection]s are added to [connections] when both [pendingA] and
 ///   [pendingB] have at least one entry.
-/// - Each socket is given TCP keep-alive settings as it is accepted or created,
-///   per [keepAlive] (defaults to [SocketKeepAlive.defaults]).
+/// - Each socket other than a unix socket, which has no TCP keep-alive, is given
+///   TCP keep-alive settings as it is accepted or created, per [keepAlive]
+///   (defaults to [SocketKeepAlive.defaults]).
 /// - When [verbose] is true, log messages are logged to [logger].
 /// - When [logTraffic] is true, socket traffic is logged to [logger].
 /// - [connectionStream] emits each new [Connection]; [done] completes when the
@@ -216,7 +217,8 @@ class SocketConnector {
   final Duration authTimeout;
 
   /// TCP keep-alive settings applied to every socket this connector accepts
-  /// or creates. Defaults to [SocketKeepAlive.defaults].
+  /// or creates, except a unix socket, which has no TCP keep-alive. Defaults
+  /// to [SocketKeepAlive.defaults].
   final SocketKeepAlive keepAlive;
 
   /// The longest a side waits, once its close begins, for its pending data
@@ -259,7 +261,8 @@ class SocketConnector {
   /// side to form a [Connection].
   ///
   /// - [keepAlive] is applied to `thisSide.socket` first, so it takes effect
-  ///   even while authentication is in progress.
+  ///   even while authentication is in progress; a unix socket, which has no
+  ///   TCP keep-alive, is left as it is.
   /// - If `thisSide.socketAuthVerifier` is set, the socket must authenticate
   ///   within [authTimeout] before any data is relayed; on failure the side is
   ///   closed.
@@ -277,9 +280,6 @@ class SocketConnector {
       throw StateError('Connector is closed');
     }
     _sides.add(thisSide);
-    // Apply TCP keep-alive to every socket as it is accepted or created. Every
-    // Side - whether from an inbound accept or an outbound connect - funnels
-    // through here, so this is the single place keep-alive needs to be set.
     keepAlive.applyTo(thisSide.socket, onError: (m) => _log(m, force: true));
     unawaited(thisSide.socket.done.then((_) {
       // NOTE: done also completes when [_FlushGate.closeWrite] shuts down the
@@ -845,7 +845,8 @@ class SocketConnector {
   ///   from [sideAPort] / [sideBPort].
   /// - [socketAuthVerifierA] / [socketAuthVerifierB] optionally authenticate
   ///   the connection on each side before any data is relayed.
-  /// - [keepAlive] sets TCP keep-alive on every accepted socket; defaults to
+  /// - [keepAlive] sets TCP keep-alive on every accepted socket except a unix
+  ///   socket, which has no TCP keep-alive; defaults to
   ///   [SocketKeepAlive.defaults].
   /// - [backlog] is passed through to [ServerSocket.bind].
   /// - [timeout] is the grace period during which the connector waits for
@@ -965,8 +966,9 @@ class SocketConnector {
   ///   spare port; [addressB] defaults to [InternetAddress.anyIPv4].
   /// - [transformAtoB] / [transformBtoA] optionally rewrite the byte stream in
   ///   each direction.
-  /// - [keepAlive] sets TCP keep-alive on every socket accepted or created;
-  ///   defaults to [SocketKeepAlive.defaults].
+  /// - [keepAlive] sets TCP keep-alive on every socket accepted or created
+  ///   except a unix socket, which has no TCP keep-alive; defaults to
+  ///   [SocketKeepAlive.defaults].
   /// - [timeout] is the grace period during which the connector waits for
   ///   connections before auto-closing; see [SocketConnector.timeout].
   /// - [closeFlushTimeout] bounds how long each side's close waits for its
@@ -1032,7 +1034,8 @@ class SocketConnector {
   /// - Side A connects to [addressA]:[portA], side B to [addressB]:[portB].
   /// - [transformAtoB] / [transformBtoA] optionally rewrite the byte stream in
   ///   each direction.
-  /// - [keepAlive] sets TCP keep-alive on both created sockets; defaults to
+  /// - [keepAlive] sets TCP keep-alive on both created sockets except a unix
+  ///   socket, which has no TCP keep-alive; defaults to
   ///   [SocketKeepAlive.defaults].
   /// - Pass an existing [connector] to relay through it instead of creating a
   ///   new one; when supplied, [verbose], [logTraffic], [timeout], [keepAlive],
@@ -1118,8 +1121,9 @@ class SocketConnector {
   ///   the first connection.
   /// - [transformAtoB] / [transformBtoA] optionally rewrite the byte stream in
   ///   each direction.
-  /// - [keepAlive] sets TCP keep-alive on every socket accepted or created;
-  ///   defaults to [SocketKeepAlive.defaults].
+  /// - [keepAlive] sets TCP keep-alive on every socket accepted or created
+  ///   except a unix socket, which has no TCP keep-alive; defaults to
+  ///   [SocketKeepAlive.defaults].
   /// - [backlog] is passed through to [ServerSocket.bind].
   /// - [beforeJoining] is called once side A has a new connection and the
   ///   corresponding outbound side B socket to [addressB]:[portB] has been

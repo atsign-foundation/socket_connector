@@ -1,3 +1,9 @@
+## 2.8.1
+
+- fix: keep-alive is no longer applied to a unix-domain socket, which has
+  no TCP keep-alive, so a connector with a unix-socket side stops logging
+  "SocketKeepAlive: failed to set" for it
+
 ## 2.8.0
 
 - feat: `halfCloseTimeout`, on `SocketConnector` and every factory. With it
